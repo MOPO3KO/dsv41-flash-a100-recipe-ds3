@@ -1,0 +1,51 @@
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_gather.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_gather.py
+@@ -67,6 +67,7 @@
+ import cuda.bindings.driver as cuda
+ import cutlass
+ import cutlass.cute as cute
++import os
+ import torch
+ import torch.distributed as dist
+ import torch.distributed._symmetric_memory as symm_mem
+@@ -341,11 +342,35 @@
+         nbytes = AllGatherRows(
+             fragments, self.world, capacity, side_by_side
+         ).mailbox_bytes()
+-        self.mailbox = symm_mem.empty(nbytes // 4, dtype=torch.int32, device=device)
+-        handle = symm_mem.rendezvous(self.mailbox, group)
+-        self.peers = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
+-        # Every slot starts as the sentinel.
+-        self.mailbox.fill_(torch.iinfo(torch.int32).min)
++        if os.environ.get("VLLM_DSV41_DUAL_SOCKET_HOST_MAILBOX", "0").strip().lower() in ("1", "true", "yes"):
++            import ctypes
++            import mmap as _mmap
++            path = f"/dev/shm/dsv41_ds2_ag_{row_bytes}_{capacity}_{int(bool(side_by_side))}"
++            stride = ((nbytes + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
++            total = stride * self.world
++            if self.rank == 0:
++                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
++                os.ftruncate(fd, total)
++                os.close(fd)
++            dist.barrier(group=group)
++            fd = os.open(path, os.O_RDWR)
++            mm = _mmap.mmap(fd, total, access=_mmap.ACCESS_WRITE)
++            os.close(fd)
++            mm[self.rank * stride:(self.rank + 1) * stride] = b"\x00\x00\x00\x80" * (stride // 4)
++            base_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
++            cudart = ctypes.CDLL("libcudart.so")
++            rc = cudart.cudaHostRegister(ctypes.c_void_p(base_addr), ctypes.c_size_t(total), ctypes.c_uint(0x03))
++            if rc != 0:
++                raise RuntimeError(f"DS2 host mailbox cudaHostRegister failed: {rc}")
++            dist.barrier(group=group)
++            self.mailbox = mm
++            self.peers = torch.tensor([base_addr + r * stride for r in range(self.world)], dtype=torch.int64, device=device)
++        else:
++            self.mailbox = symm_mem.empty(nbytes // 4, dtype=torch.int32, device=device)
++            handle = symm_mem.rendezvous(self.mailbox, group)
++            self.peers = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
++            # Every slot starts as the sentinel.
++            self.mailbox.fill_(torch.iinfo(torch.int32).min)
+         self.generations = torch.zeros(
+             capacity * (self.world - 1), dtype=torch.int32, device=device
+         )

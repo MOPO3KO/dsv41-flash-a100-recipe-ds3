@@ -1,0 +1,31 @@
+--- a/vllm/dsv41_opt_profile.py
++++ b/vllm/dsv41_opt_profile.py
+@@ -642,6 +642,28 @@
+         for key, value in PROFILES[name].items():
+             os.environ.setdefault(key, value)
+ 
++    # DS2 (2026-12-26): dual-socket topology guard.
++    # On 2x Xeon E5 v4 (2 GPUs per socket) flat GPU-to-GPU P2P BAR1 paths
++    # collapse across QPI. VLLM_DSV41_DUAL_SOCKET_HOST_MAILBOX=1 enables the
++    # custom CuTe all-reduce/all-gather/Markov exchange with host-mapped shared
++    # mailboxes (all_reduce.py, all_gather.py, markov_symm.py patches); the
++    # other flat cross-socket P2P paths stay disabled.
++    if os.environ.get("VLLM_DSV41_DUAL_SOCKET", "0").strip().lower() in ("1", "true", "yes"):
++        _host_mb = os.environ.get("VLLM_DSV41_DUAL_SOCKET_HOST_MAILBOX", "0").strip().lower() in ("1", "true", "yes")
++        for _ds2_key, _ds2_val in (
++            ("VLLM_DSV41_MARKOV_SYMM_MEM", "1" if _host_mb else "0"),
++            ("VLLM_DSV41_PREFILL_DMA_RING", "0"),
++            ("VLLM_DSV41_PREFILL_ROW_SHARD", "0"),
++        ):
++            os.environ[_ds2_key] = _ds2_val
++        _pcie = os.environ.get("VLLM_DSV41_AMPERE_PCIE_COLLECTIVES", "").strip().lower()
++        if _host_mb:
++            os.environ["VLLM_DSV41_AMPERE_PCIE_COLLECTIVES"] = _pcie if _pcie in ("1", "force", "ring") else "1"
++        else:
++            os.environ["VLLM_DSV41_AMPERE_PCIE_COLLECTIVES"] = "0"
++        if not os.environ.get("NCCL_P2P_LEVEL"):
++            os.environ["NCCL_P2P_LEVEL"] = "PHB"
++
+     # Set NCCL_PROTO=Simple BEFORE torch/libnccl is imported ONLY when running
+     # on switch-connected PCIe GPUs (PIX/PXB, zero active NVLinks) where CuTe
+     # Lamport handles small decode messages (M<=60) and NCCL only handles

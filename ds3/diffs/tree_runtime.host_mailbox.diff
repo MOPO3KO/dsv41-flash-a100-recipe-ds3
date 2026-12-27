@@ -1,0 +1,75 @@
+--- a/dsv41_tree_runtime.py
++++ b/dsv41_tree_runtime.py
+@@ -1491,22 +1491,56 @@
+                 topo = ampere_peer_topology()
+                 if topo is not None:
+                     grp = get_tp_group().device_group
+-                    self._symm_mailbox = symm_mem.empty(
+-                        3 * self.op.tp_size * 16, dtype=torch.int32, device=device
+-                    )
+-                    handle = symm_mem.rendezvous(self._symm_mailbox, grp)
+-                    self._symm_peers = torch.tensor(
+-                        handle.buffer_ptrs, dtype=torch.int64, device=device
+-                    )
+-                    self._symm_mailbox.zero_()
+-                    self._symm_gen = torch.zeros(1, dtype=torch.int32, device=device)
+-                    torch.cuda.synchronize(device)
+-                    dist.barrier(group=grp)
+-                    self._use_symm = True
+-                    logger.info_once(
+-                        "Tree-DSpark T1 using fused Lamport symm_mem P2P exchange (%s, tp=%d).",
+-                        topo, self.op.tp_size,
+-                    )
++                    if os.environ.get("VLLM_DSV41_DUAL_SOCKET_HOST_MAILBOX", "0").strip().lower() in ("1", "true", "yes"):
++                        import ctypes
++                        import mmap as _mmap
++                        _tp = int(self.op.tp_size)
++                        _rank = int(self.op.tp_rank)
++                        _stride = 2 << 20
++                        _total = _stride * _tp
++                        _path = "/dev/shm/dsv41_ds2_tree_mailbox"
++                        if _rank == 0:
++                            _fd = os.open(_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
++                            os.ftruncate(_fd, _total)
++                            os.close(_fd)
++                        dist.barrier(group=grp)
++                        _fd = os.open(_path, os.O_RDWR)
++                        _mm = _mmap.mmap(_fd, _total, access=_mmap.ACCESS_WRITE)
++                        os.close(_fd)
++                        _mm[_rank * _stride:(_rank + 1) * _stride] = b"\x00" * _stride
++                        dist.barrier(group=grp)
++                        _base = ctypes.addressof(ctypes.c_char.from_buffer(_mm))
++                        _cudart = ctypes.CDLL("libcudart.so")
++                        _rc = _cudart.cudaHostRegister(ctypes.c_void_p(_base), ctypes.c_size_t(_total), ctypes.c_uint(0x03))
++                        if _rc != 0:
++                            raise RuntimeError(f"DS3 tree host mailbox cudaHostRegister failed: {_rc}")
++                        dist.barrier(group=grp)
++                        self._symm_mailbox = _mm
++                        self._symm_peers = torch.tensor([_base + _r * _stride for _r in range(_tp)], dtype=torch.int64, device=device)
++                        self._symm_gen = torch.zeros(1, dtype=torch.int32, device=device)
++                        torch.cuda.synchronize(device)
++                        self._use_symm = True
++                        logger.info_once(
++                            "Tree-DSpark T1 using host-mapped shared mailbox exchange (DS3 dual-socket, tp=%d).",
++                            _tp,
++                        )
++                    else:
++                        self._symm_mailbox = symm_mem.empty(
++                            3 * self.op.tp_size * 16, dtype=torch.int32, device=device
++                        )
++                        handle = symm_mem.rendezvous(self._symm_mailbox, grp)
++                        self._symm_peers = torch.tensor(
++                            handle.buffer_ptrs, dtype=torch.int64, device=device
++                        )
++                        self._symm_mailbox.zero_()
++                        self._symm_gen = torch.zeros(1, dtype=torch.int32, device=device)
++                        torch.cuda.synchronize(device)
++                        dist.barrier(group=grp)
++                        self._use_symm = True
++                        logger.info_once(
++                            "Tree-DSpark T1 using fused Lamport symm_mem P2P exchange (%s, tp=%d).",
++                            topo, self.op.tp_size,
++                        )
+             except Exception as _exc:
+                 logger.warning_once("Tree-DSpark symm_mem init failed (%s); falling back to NCCL.", _exc)
+                 self._use_symm = False

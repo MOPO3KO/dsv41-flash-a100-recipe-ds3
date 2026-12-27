@@ -1,0 +1,85 @@
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
+@@ -219,6 +219,16 @@
+     )
+ 
+ 
++@dsl_user_op
++def _poll_backoff(*, loc=None, ip=None) -> None:
++    """Sleep briefly before re-polling host-mapped mailbox slots.
++
++    Each wait loop has hundreds of threads issuing 16-byte volatile host loads;
++    without a backoff a single missed fragment floods PCIe with repeated polls.
++    """
++    _asm(None, [], "nanosleep.u32 128;", "", True, loc, ip)
++
++
+ @cute.jit
+ def poll(address: Int64, words: cute.Tensor):
+     """Wait until the slot at `address` holds no sentinel, read it into
+@@ -228,6 +238,7 @@
+         words[i] = fragment[i]
+     dirty = fragment_has_negative_zero(words)
+     while dirty:
++        _poll_backoff()
+         fragment = load_fragment(address, volatile=True)
+         for i in cutlass.range_constexpr(4):
+             words[i] = fragment[i]
+@@ -245,6 +256,7 @@
+         words[i] = fragment[i]
+     dirty = fragment_has_negative_zero(words)
+     while dirty:
++        _poll_backoff()
+         fragment = load_fragment(address, volatile=True)
+         for i in cutlass.range_constexpr(4):
+             words[i] = fragment[i]
+@@ -3747,11 +3759,44 @@
+                                 )
+                             )
+         nbytes = two_shot_bytes + oneshot_bytes + ring_bytes + hdb_bytes
+-        self.mailbox = symm_mem.empty(nbytes // 2, dtype=torch.bfloat16, device=device)
+-        handle = symm_mem.rendezvous(self.mailbox, group)
+-        self.peers = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
+-        # Every slot starts as the sentinel, BF16 negative zero.
+-        self.mailbox.view(torch.int16).fill_(-32768)
++        if os.environ.get("VLLM_DSV41_DUAL_SOCKET_HOST_MAILBOX", "0").strip().lower() in ("1", "true", "yes"):
++            # DS2 (dual-socket Xeon): GPU-to-GPU BAR1 stores across sockets are
++            # slow (~0.5 GB/s), while mapped pinned host memory is reachable from
++            # every GPU via UVA (~10 GB/s). Keep the all-reduce mailboxes in a
++            # shared /dev/shm file mapped and registered in every TP worker.
++            import ctypes
++            import mmap as _mmap
++            path = os.environ.get("VLLM_DSV41_DUAL_SOCKET_MAILBOX_PATH", "/dev/shm/dsv41_ds2_ampere_mailbox")
++            stride = ((nbytes + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
++            total = stride * self.world
++            if self.rank == 0:
++                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
++                os.ftruncate(fd, total)
++                os.close(fd)
++            dist.barrier(group=group)
++            fd = os.open(path, os.O_RDWR)
++            mm = _mmap.mmap(fd, total, access=_mmap.ACCESS_WRITE)
++            os.close(fd)
++            # Every slot starts as the sentinel, BF16 negative zero (int16 -32768).
++            mm[self.rank * stride:(self.rank + 1) * stride] = b"\x00\x80" * (stride // 2)
++            base_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
++            cudart = ctypes.CDLL("libcudart.so")
++            rc = cudart.cudaHostRegister(ctypes.c_void_p(base_addr), ctypes.c_size_t(total), ctypes.c_uint(0x03))
++            if rc != 0:
++                raise RuntimeError(f"DS2 host mailbox cudaHostRegister failed: {rc}")
++            dist.barrier(group=group)
++            self.mailbox = mm
++            self.peers = torch.tensor(
++                [base_addr + r * stride for r in range(self.world)],
++                dtype=torch.int64,
++                device=device,
++            )
++        else:
++            self.mailbox = symm_mem.empty(nbytes // 2, dtype=torch.bfloat16, device=device)
++            handle = symm_mem.rendezvous(self.mailbox, group)
++            self.peers = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
++            # Every slot starts as the sentinel, BF16 negative zero.
++            self.mailbox.view(torch.int16).fill_(-32768)
+         ring_gen_len = capacity if self.ring_min_rows > 0 else 0
+         hdb_gen_len = self.hdb_capacity if self.hdb_min_rows > 0 else 0
+         self.generations_all = torch.zeros(

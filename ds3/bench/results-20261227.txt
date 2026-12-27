@@ -1,0 +1,43 @@
+DS3 final benchmark results (2026-12-27)
+
+Hardware: 4x NVIDIA A100 80GB PCIe (2 per socket), dual-socket Xeon E5-2698 v4,
+136 GiB memory available to the serving environment, 180 W power limit,
+SM clock 1410 MHz, memory clock 1512 MHz.
+Profile: SPEC_PROFILE=v4 (v4.1), PREFILL_PROFILE=ds2, PREFILL_CUDAGRAPH=1,
+VLLM_DSV41_DUAL_SOCKET_HOST_MAILBOX=1, host-mapped TwoShot / column gathers,
+automatic Engram page-cache and 64K PTE warm-up.
+
+=== Common single-stream benchmark (bench/bench_compare.py) ===
+warmup: ok 140 ms
+warm0: 221.4 tok/s (1.355 s)
+warm1: 235.3 tok/s (1.275 s)
+
+decode1 (200 tokens, 3 runs):
+  221.5, 221.4, 224.7 tok/s; mean 222.5, min 221.4, max 224.7
+
+decode2 (250 tokens, 3 runs):
+  247.2 (234 completion tokens), 222.4, 209.2 tok/s; mean 226.3, min 209.2, max 247.2
+
+seeded 250/300-token runs, T=0.2 (9 runs):
+  221.6, 235.1, 222.3, 218.9, 240.7, 230.5, 233.8, 231.4, 227.7 tok/s
+  mean 229.1, median 230.5, min 218.9, max 240.7; >200 tok/s: 9/9
+
+T=1.0, 300 tokens (4 runs):
+  205.5, 199.5, 215.8, 218.5 tok/s; mean 209.8, min 199.5, max 218.5
+
+greedy code (300 tokens, 2 runs): mean 355.5 tok/s
+
+prefill 2540 tokens:
+  cold: 0.482 s, 5268 tok/s
+  warm: 0.201 s, 12660 tok/s
+
+=== Startup / warm-up ===
+64K PTE warm-up: HTTP 200, prompt_tokens=72007, 12.63 s (5700 tok/s)
+/health OK: about 5 min 20 s after start
+READY marker: about 7 min 50 s after start (includes page-cache + PTE warm passes)
+
+=== Reference comparison from the same benchmark run ===
+Profile                                   decode1  decode2  seeded T=0.2  T=1.0  greedy code  prefill warm
+Safe v3 stock (reference)                 151.5    150.2    156.3         147.2  208.8        8138 tok/s
+DS2 v3 host-mailbox (reference)           172.1    172.0    183.9         177.6  285.9        8837 tok/s
+DS3 v4.1 host-mailbox + prefill CG        222.5    226.3    229.1         209.8  355.5        12660 tok/s
